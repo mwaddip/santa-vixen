@@ -497,7 +497,7 @@ mod tests {
         use ergo_sigma::evaluator::CollItems;
         let pair = |a: i32, b: i64| Value::Tuple(vec![Value::Int(a), Value::Long(b)]);
         let elem = SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong]);
-        let columns = Some(Box::new((Value::CollInt(vec![1, 2, 3]), Value::CollLong(vec![1, 2]))));
+        let columns = Some(Box::new((Value::CollInt(vec![1, 2, 3].into()), Value::CollLong(vec![1, 2].into()))));
         let v = Value::CollLegacyPair(CollItems::new(vec![pair(1, 1), pair(2, 2)]), Box::new(elem), columns);
         let got = with_env(|env| encode_value(&v, env)).expect("encode");
         assert_eq!(got, json!({"kind": "Coll",
