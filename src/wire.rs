@@ -69,8 +69,11 @@ fn section_block_version(bytes: &[u8]) -> Result<u8, ()> {
 /// context, activated 1. `Err(())` collapses every impl-side failure (parse or
 /// write) into the `errored` outcome — the round-trip could not reproduce the
 /// blessed bytes.
-fn roundtrip(kind: &str, bytes: &[u8], activated: u8) -> Option<Result<Vec<u8>, ()>> {
+fn roundtrip(kind: &str, bytes: &[u8], activated: u8, tree_version: Option<u8>) -> Option<Result<Vec<u8>, ()>> {
     let mut r = VlqReader::new(bytes).with_activated_script_version(activated);
+    if kind == "Transaction" {
+        r.set_ergo_tree_version(tree_version);
+    }
     let mut w = VlqWriter::new();
     Some(match kind {
         "Constant" => read_constant(&mut r)
@@ -111,14 +114,31 @@ fn roundtrip(kind: &str, bytes: &[u8], activated: u8) -> Option<Result<Vec<u8>, 
         "ErgoTree" => {
             let lenient = lenient_tree_bytes(bytes);
             let had_size = bytes.first().is_some_and(|&h| h & 0x08 != 0);
+            // The lenient read covers roots the sized path refuses to type.
+            // Where it fails and the tree is sized, the tree is read as the
+            // node reads it, size field and all, so a failure the size bit
+            // degrades to an unparsed tree stays degraded.
             let mut tr = VlqReader::new(&lenient).with_activated_script_version(activated);
-            read_ergo_tree(&mut tr)
-                .map_err(drop)
-                .and_then(|mut t| {
-                    t.has_size = had_size;
-                    write_ergo_tree(&mut w, &t).map_err(drop)
-                })
-                .map(|()| w.result())
+            let lenient_read = read_ergo_tree(&mut tr).map_err(drop).and_then(|mut t| {
+                // The node's box readers refuse a sizeless tree that calls a
+                // method its version does not have; a sized one degrades,
+                // which the sized read below reproduces.
+                ergo_ser::ergo_tree::check_resolvable_methods(&t).map_err(drop)?;
+                t.has_size = had_size;
+                let mut lw = VlqWriter::new();
+                write_ergo_tree(&mut lw, &t).map_err(drop).map(|()| lw.result())
+            });
+            match lenient_read {
+                Ok(out) => Ok(out),
+                Err(()) if had_size => {
+                    let mut tr = VlqReader::new(bytes).with_activated_script_version(activated);
+                    read_ergo_tree(&mut tr)
+                        .map_err(drop)
+                        .and_then(|t| write_ergo_tree(&mut w, &t).map_err(drop))
+                        .map(|()| w.result())
+                }
+                Err(()) => Err(()),
+            }
         }
         // A block's transactions section, read as a node reads one: on a reader
         // with no activated version of its own. arkadianet's section reader
@@ -143,11 +163,15 @@ fn roundtrip(kind: &str, bytes: &[u8], activated: u8) -> Option<Result<Vec<u8>, 
 /// Round-trip one wire entry. `kind` selects the codec; `activated` is the
 /// entry's `version.activated`.
 pub fn run_entry(kind: &str, bytes_hex: &str, activated: u8) -> WireOutcome {
+    run_entry_at(kind, bytes_hex, activated, None)
+}
+
+pub fn run_entry_at(kind: &str, bytes_hex: &str, activated: u8, tree_version: Option<u8>) -> WireOutcome {
     let bytes = match sval::hex_decode(bytes_hex) {
         Ok(b) => b,
         Err(e) => return WireOutcome::Panicked { note: format!("bad bytes_hex: {e:?}") },
     };
-    match roundtrip(kind, &bytes, activated) {
+    match roundtrip(kind, &bytes, activated, tree_version) {
         None => WireOutcome::NotImplemented,
         Some(Ok(out)) => WireOutcome::RoundTrip { bytes_hex: sval::hex_lower(&out) },
         Some(Err(())) => WireOutcome::Errored,
