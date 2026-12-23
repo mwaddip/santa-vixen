@@ -58,8 +58,8 @@ fn verdicts(doc: &Value, g: &Grading) -> Result<(), String> {
 }
 
 /// The selection cases over a temporary tree built from `files` (runner-integration §4.1): a wire file
-/// `{"entries": [{"kind": k}]}` with its `activation_rule` when given, another `.json` `{"entries": []}`,
-/// `grading.json` `{}`, a non-JSON file some text.
+/// `{"entries": [{"kind": k}]}` with its `activation_rule` and `script_rule` when given, another `.json`
+/// `{"entries": []}`, `grading.json` `{}`, a non-JSON file some text.
 fn selections(doc: &Value) -> Result<(), String> {
     let n = TREE_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -80,6 +80,9 @@ fn selections(doc: &Value) -> Result<(), String> {
                 let mut w = json!({"entries": [{"kind": kind}]});
                 if let Some(a) = f.get("activation_rule") {
                     w["activation_rule"] = a.clone();
+                }
+                if let Some(s) = f.get("script_rule") {
+                    w["script_rule"] = s.clone();
                 }
                 w.to_string()
             } else if path.extension().and_then(|x| x.to_str()) != Some("json") {

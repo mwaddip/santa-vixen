@@ -47,7 +47,8 @@ fn version_index(v: &str) -> Option<usize> {
 }
 
 /// The files `scope` selects: its tiers; the `any` slot, or a slot at or below its version; and for a wire file, its
-/// one kind among `kinds` (when declared) and, when `activation` is false, not an `activation_rule: true` envelope.
+/// one kind among `kinds` (when declared), not an `activation_rule: true` envelope when `activation` is false, and not
+/// a `script_rule: true` envelope when `scripts` is false.
 pub fn select(files: &[VectorFile], vectors: &Path, scope: &Scope) -> Result<Vec<VectorFile>, String> {
     let vmax = version_index(&scope.version).ok_or(format!("unknown version {:?}", scope.version))?;
     let mut out = Vec::new();
@@ -56,7 +57,7 @@ pub fn select(files: &[VectorFile], vectors: &Path, scope: &Scope) -> Result<Vec
         if !scope.tiers.contains(&f.tier) || !slot {
             continue;
         }
-        if f.tier == "wire" && (scope.kinds.is_some() || !scope.activation) {
+        if f.tier == "wire" && (scope.kinds.is_some() || !scope.activation || !scope.scripts) {
             let text = fs::read_to_string(vectors.join(&f.rel)).map_err(|e| format!("vectors/{}: {e}", f.rel))?;
             let doc: Value = serde_json::from_str(&text).map_err(|e| format!("vectors/{}: {e}", f.rel))?;
             let mut kinds: Vec<&str> =
@@ -71,6 +72,9 @@ pub fn select(files: &[VectorFile], vectors: &Path, scope: &Scope) -> Result<Vec
                 continue;
             }
             if !scope.activation && doc["activation_rule"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            if !scope.scripts && doc["script_rule"].as_bool().unwrap_or(false) {
                 continue;
             }
         }

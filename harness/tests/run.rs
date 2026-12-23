@@ -245,3 +245,29 @@ fn bounded_files_run_as_children_of_the_runner() {
     assert!(a.as_object().is_some_and(|m| !m.is_empty() && m.values().all(|x| x.get("error").is_some_and(|e| e != "exceeded" && e != "panicked"))), "{a}");
     assert_eq!(r["totals"]["red"], 0, "an honest runner is all nice, its bounded files run as children");
 }
+
+#[test]
+fn results_json_records_scripts_only_when_false() {
+    let t = small_santa("results-scripts", &[]);
+    for (rj, want) in [
+        (
+            json!({"version": "v4", "tiers": ["chain"]}),
+            json!({"version": "v4", "tiers": ["chain"], "cost": true}),
+        ),
+        (
+            json!({"version": "v4", "tiers": ["chain"], "scripts": true}),
+            json!({"version": "v4", "tiers": ["chain"], "cost": true}),
+        ),
+        (
+            json!({"version": "v4", "tiers": ["chain"], "scripts": false}),
+            json!({"version": "v4", "tiers": ["chain"], "cost": true, "scripts": false}),
+        ),
+    ] {
+        let d = temp("results-scripts-rj");
+        let p = d.join("runner.json");
+        fs::write(&p, rj.to_string()).unwrap();
+        let out = d.join("out");
+        main_run(&p, &t, &out, &honest).unwrap();
+        assert_eq!(results(&out)["scope"], want, "{rj}");
+    }
+}

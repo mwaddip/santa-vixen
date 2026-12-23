@@ -122,6 +122,9 @@ impl Tally {
         if !scope.activation {
             sc["activation"] = json!(false);
         }
+        if !scope.scripts {
+            sc["scripts"] = json!(false);
+        }
         json!({
             "schema": "santa-runner-results/v1", "santa": santa, "scope": sc, "slices": slices,
             "totals": {"red": red, "not_implemented": not_implemented},

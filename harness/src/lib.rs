@@ -35,6 +35,8 @@ pub struct Scope {
     pub kinds: Option<Vec<String>>,
     /// Whether it applies the rules tied to the activated script version (default true).
     pub activation: bool,
+    /// Whether it parses scripts inside wire objects rather than copying them as bytes (default true).
+    pub scripts: bool,
 }
 
 /// The scope keys of a runner.json (SANTA's own keys — `name`, `label`, `impl`, `control`, `runner` — are allowed and
@@ -42,7 +44,9 @@ pub struct Scope {
 /// tiers; empty, unknown or repeated kinds, or kinds without the wire tier; a flag that is not a boolean.
 pub fn parse_scope(j: &Value) -> Result<Scope, String> {
     // SANTA's entry keys and the scope keys: a misspelt key would silently fall back to a default and change the scope
-    const KEYS: [&str; 10] = ["name", "label", "impl", "control", "runner", "version", "tiers", "cost", "kinds", "activation"];
+    const KEYS: [&str; 11] = [
+        "name", "label", "impl", "control", "runner", "version", "tiers", "cost", "kinds", "activation", "scripts",
+    ];
     if let Some(k) = j.as_object().ok_or("runner.json: not an object")?.keys().find(|k| !KEYS.contains(&k.as_str())) {
         return Err(format!("runner.json: unknown key {k:?}; known: {KEYS:?}"));
     }
@@ -89,7 +93,7 @@ pub fn parse_scope(j: &Value) -> Result<Scope, String> {
         Some(Value::Bool(b)) => Ok(*b),
         Some(v) => Err(format!("runner.json: {k:?} is {v}, not a boolean")),
     };
-    Ok(Scope { version, tiers, cost: flag("cost")?, kinds, activation: flag("activation")? })
+    Ok(Scope { version, tiers, cost: flag("cost")?, kinds, activation: flag("activation")?, scripts: flag("scripts")? })
 }
 
 /// The runner's scope, from its runner.json.

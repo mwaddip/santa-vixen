@@ -1,6 +1,6 @@
 //! The harness's self-checks against a SANTA checkout: `$SANTA_DIR`, or the nearest ancestor of this crate holding
 //! `vectors/grading.json` (a runner checked out as SANTA's submodule). Never skipped.
-use santa_harness::{grading::Grading, oracle, read_scope, santa_commit};
+use santa_harness::{grading::Grading, oracle, parse_scope, read_scope, santa_commit, selection};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -129,10 +129,97 @@ fn read_scope_refuses_what_conform_refuses() {
         json!({"version": "v6", "tiers": ["wire"], "kinds": []}),
         json!({"version": "v6", "tiers": ["wire"], "kinds": ["Boxes"]}),
         json!({"version": "v6", "tiers": ["eval"], "activations": false}),
+        json!({"version": "v6", "tiers": ["eval"], "scripts": "false"}),
+        json!({"version": "v6", "tiers": ["eval"], "script": false}),
     ] {
         assert!(scope(bad.clone()).is_err(), "accepted {bad}");
     }
+    let bad_bool = scope(json!({"version": "v6", "tiers": ["eval"], "scripts": "false"})).unwrap_err();
+    assert!(bad_bool.contains("not a boolean"), "{bad_bool}");
+    assert!(scope(json!({"version": "v6", "tiers": ["eval"], "script": false})).unwrap_err().contains("unknown key"));
     let sc = scope(json!({"name": "x", "label": "x", "impl": null, "version": "v6", "tiers": ["eval", "wire"]})).unwrap();
-    assert!(sc.cost && sc.activation && sc.kinds.is_none());
+    assert!(sc.cost && sc.activation && sc.scripts && sc.kinds.is_none());
     assert_eq!(sc.tiers, vec!["eval".to_string(), "wire".to_string()]);
+    assert!(!scope(json!({"version": "v6", "tiers": ["eval"], "scripts": false})).unwrap().scripts);
+}
+
+#[test]
+fn select_drops_script_rule_files_only_when_scripts_is_false() {
+    let root = temp("select-scripts");
+    let vectors = root.join("vectors");
+    let write = |rel: &str, body: Value| {
+        let p = vectors.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, body.to_string()).unwrap();
+    };
+    let plain = "wire/v6/authored/a_plain.json";
+    let script_true = "wire/v6/authored/b_script_true.json";
+    let script_false = "wire/v6/authored/c_script_false.json";
+    let both = "wire/v6/authored/d_both.json";
+    write(plain, json!({"entries": [{"kind": "Box"}]}));
+    write(script_true, json!({"script_rule": true, "entries": [{"kind": "Box"}]}));
+    write(script_false, json!({"script_rule": false, "entries": [{"kind": "Box"}]}));
+    write(both, json!({"activation_rule": true, "script_rule": true, "entries": [{"kind": "Box"}]}));
+    let all = selection::discover(&vectors).unwrap();
+    for (activation, scripts, want) in [
+        (true, true, vec![plain, script_true, script_false, both]),
+        (false, true, vec![plain, script_true, script_false]),
+        (true, false, vec![plain, script_false]),
+        (false, false, vec![plain, script_false]),
+    ] {
+        for kinds in [Value::Null, json!(["Box"])] {
+            let mut j = json!({"version": "v6", "tiers": ["wire"], "activation": activation, "scripts": scripts});
+            if !kinds.is_null() {
+                j["kinds"] = kinds.clone();
+            }
+            let sc = parse_scope(&j).unwrap();
+            let got: Vec<String> = selection::select(&all, &vectors, &sc).unwrap().into_iter().map(|f| f.rel).collect();
+            let want: Vec<String> = want.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(got, want, "activation={activation} scripts={scripts} kinds={kinds}");
+        }
+        let sc = parse_scope(&json!({
+            "version": "v6", "tiers": ["wire"], "kinds": ["Constant"], "activation": activation, "scripts": scripts,
+        }))
+        .unwrap();
+        assert!(selection::select(&all, &vectors, &sc).unwrap().is_empty());
+    }
+    let eval = "eval/v6/authored/e_eval.json";
+    let non_bool = "wire/v6/authored/e_non_bool.json";
+    write(eval, json!({"script_rule": true, "entries": []}));
+    write(non_bool, json!({"script_rule": "true", "entries": [{"kind": "Box"}]}));
+    let all = selection::discover(&vectors).unwrap();
+    let sc = parse_scope(&json!({"version": "v6", "tiers": ["eval", "wire"], "scripts": false})).unwrap();
+    let got: Vec<String> = selection::select(&all, &vectors, &sc).unwrap().into_iter().map(|f| f.rel).collect();
+    assert_eq!(got, vec![eval, plain, script_false, non_bool]);
+}
+
+#[test]
+fn the_selection_oracle_honours_script_rule() {
+    let s = santa();
+    let g = grading(&s);
+    let doc = |selects: Value| {
+        json!({
+            "schema": "santa-oracle-selection/v1",
+            "files": [
+                {"path": "wire/v6/authored/plain.json", "kind": "Box"},
+                {"path": "wire/v6/authored/ruled.json", "kind": "Box", "script_rule": true},
+            ],
+            "cases": [{
+                "name": "wire-no-scripts-drops-script-rule-files",
+                "scope": {"version": "v6", "tiers": ["wire"], "scripts": false},
+                "selects": selects,
+            }],
+        })
+    };
+    let ok = temp("oracle-scripts-ok");
+    fs::create_dir_all(ok.join("oracle")).unwrap();
+    fs::write(ok.join("oracle/selection.json"), doc(json!(["wire/v6/authored/plain.json"])).to_string()).unwrap();
+    oracle::check(&ok, &g).unwrap();
+
+    let bad = temp("oracle-scripts-bad");
+    fs::create_dir_all(bad.join("oracle")).unwrap();
+    let wrong = json!(["wire/v6/authored/plain.json", "wire/v6/authored/ruled.json"]);
+    fs::write(bad.join("oracle/selection.json"), doc(wrong).to_string()).unwrap();
+    let e = oracle::check(&bad, &g).unwrap_err();
+    assert!(e.contains("wire-no-scripts-drops-script-rule-files"), "{e}");
 }
