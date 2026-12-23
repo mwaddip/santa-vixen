@@ -36,3 +36,6 @@ santa-harness = { path = "harness" }
 # its public API surface (ReductionContext.extension / SigmaValue::BigInt).
 indexmap = "2"
 num-bigint = "0.5"
+# authds avl_prove: the node's own prover, and the key/value type its operations take.
+ergo-avltree = { path = "../ergo/ergo-avltree" }
+bytes = "1"

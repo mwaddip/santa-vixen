@@ -1,4 +1,5 @@
-//! authds tier — the `avl_verify` arm, over arkadianet's own AVL wrapper
+//! authds tier — the `avl_prove` arm over the node's own prover (`ergo-avltree`, as ergo-state builds it) and
+//! the `avl_verify` arm over arkadianet's own AVL wrapper
 //! (`ergo_sigma::avl::AvlVerifier`), per `runner-contract-authds.md`.
 //!
 //! Three chained dimensions (contract §4: `accepted → results → digest`, an
@@ -59,6 +60,10 @@ use crate::sval;
 const REPORTABLE: [&str; 5] = ["Lookup", "Insert", "Remove", "Update", "InsertOrUpdate"];
 
 pub enum AuthdsOutcome {
+    Proved {
+        proofs: Vec<String>,
+        digests: Vec<String>,
+    },
     Verified {
         proof_accepted: bool,
         results: Vec<J>,
@@ -76,6 +81,9 @@ pub enum AuthdsOutcome {
 impl AuthdsOutcome {
     pub fn to_json(&self) -> J {
         match self {
+            AuthdsOutcome::Proved { proofs, digests } => {
+                serde_json::json!({"proofs": proofs, "digests": digests, "error": null})
+            }
             AuthdsOutcome::Verified { proof_accepted, results, new_digest_hex } => {
                 serde_json::json!({
                     "proof_accepted": proof_accepted,
@@ -217,10 +225,11 @@ fn verify(settings: &J, payload: &J) -> Result<AuthdsOutcome, String> {
 /// cannot report faithfully become `not-implemented` (contract §4's blue
 /// growth-ledger cell); decode/setup failures become `errored`.
 pub fn run_entry(entry: &J) -> AuthdsOutcome {
+    if entry["kind"].as_str() == Some("avl_prove") {
+        return prove(&entry["settings"], &entry["payload"]).unwrap_or(AuthdsOutcome::Errored);
+    }
     if entry["kind"].as_str() != Some("avl_verify") {
-        // `avl_prove` is out of scope for this arm (arkadianet has a prover
-        // under ergo-state, but growing that arm is a separate ask), and an
-        // unrecognised kind is a coverage cell, not a failure.
+        // An unrecognised kind is a coverage cell, not a failure.
         return AuthdsOutcome::NotImplemented;
     }
     let ops = match entry["payload"]["operations"].as_array() {
@@ -237,4 +246,67 @@ pub fn run_entry(entry: &J) -> AuthdsOutcome {
         Ok(outcome) => outcome,
         Err(_) => AuthdsOutcome::Errored,
     }
+}
+
+/// `avl_prove`: the node's own prover (`ergo-avltree`), built as ergo-state builds its state-root provers
+/// (`BatchAVLProver::new(tree, true)`). A fresh tree starts from its own empty-tree sentinel, and one prover spans
+/// every `generate_proof` boundary, so each proof starts where the previous one ended.
+fn prove(settings: &J, payload: &J) -> Result<AuthdsOutcome, String> {
+    use bytes::Bytes;
+    use ergo_avltree::{
+        authenticated_tree_ops::AuthenticatedTreeOps,
+        batch_avl_prover::BatchAVLProver,
+        batch_node::AVLTree,
+        operation::{KeyDelta, KeyValue, Operation},
+    };
+    let key_length = settings["key_length"].as_u64().ok_or("key_length missing")? as usize;
+    let value_length = settings["value_length"].as_u64().map(|n| n as usize);
+    // A fresh in-memory tree has no label-only nodes to resolve.
+    let mut prover = BatchAVLProver::new(
+        AVLTree::new(|_| panic!("unexpected label-only node in a fresh prover"), key_length, value_length),
+        true,
+    );
+    let ops = payload["operations"].as_array().ok_or("operations missing")?;
+    let boundaries = payload["gen_proof_after"]
+        .as_array()
+        .ok_or("gen_proof_after missing")?
+        .iter()
+        .map(|j| j.as_u64().map(|n| n as usize).ok_or("bad proof boundary"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut proofs = Vec::new();
+    let mut digests = Vec::new();
+    for (index, op) in ops.iter().enumerate() {
+        let key = Bytes::from(
+            sval::hex_decode(op["key_hex"].as_str().ok_or("key missing")?).map_err(|e| format!("{e:?}"))?,
+        );
+        let kv = || -> Result<KeyValue, String> {
+            Ok(KeyValue {
+                key: key.clone(),
+                value: Bytes::from(
+                    sval::hex_decode(op["value_hex"].as_str().ok_or("value missing")?)
+                        .map_err(|e| format!("{e:?}"))?,
+                ),
+            })
+        };
+        let operation = match op["tag"].as_str().ok_or("tag missing")? {
+            "Lookup" => Operation::Lookup(key),
+            "Insert" => Operation::Insert(kv()?),
+            "Update" => Operation::Update(kv()?),
+            "InsertOrUpdate" => Operation::InsertOrUpdate(kv()?),
+            "Remove" => Operation::Remove(key),
+            "RemoveIfExists" => Operation::RemoveIfExists(key),
+            "UnknownModification" => Operation::UnknownModification(key),
+            "UpdateLongBy" => Operation::UpdateLongBy(KeyDelta {
+                key,
+                delta: op["delta"].as_str().ok_or("delta missing")?.parse::<i64>().map_err(|e| e.to_string())?,
+            }),
+            _ => return Ok(AuthdsOutcome::NotImplemented),
+        };
+        prover.perform_one_operation(&operation).map_err(|e| e.to_string())?;
+        if boundaries.contains(&index) {
+            proofs.push(sval::hex_lower(&prover.generate_proof()));
+            digests.push(sval::hex_lower(&prover.digest().ok_or("prover digest absent")?));
+        }
+    }
+    Ok(AuthdsOutcome::Proved { proofs, digests })
 }

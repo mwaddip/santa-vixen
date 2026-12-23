@@ -8,7 +8,7 @@
 //! evaluated INLINE by arkadianet's production evaluator (no eager pre-pass);
 //! the runner adds nothing — whatever the impl does is what gets graded.
 
-use ergo_primitives::cost::CostAccumulator;
+use ergo_primitives::cost::{CostAccumulator, JitCost};
 use ergo_primitives::digest::{blake2b256, ModifierId};
 use ergo_primitives::reader::VlqReader;
 use ergo_primitives::writer::VlqWriter;
@@ -90,6 +90,10 @@ fn decode_failure_outcome(e: sval::BridgeError, site: &str) -> Outcome {
     }
 }
 
+/// The oracle evaluates every entry under `DefaultEvalSettings.scriptCostLimitInEvaluator` (1,000,000 block cost, so
+/// 10,000,000 JitCost), and a runner sets the same limit (runner contract, cost-limit note).
+const SCRIPT_COST_LIMIT: JitCost = JitCost::from_jit(10_000_000);
+
 /// Make tree bytes leniently parseable for EVAL. arkadianet mirrors mainnet
 /// consensus at parse: a size-flagged tree whose root is a non-SigmaProp
 /// `Const` wraps as unparsed (Scala's CheckDeserializedScriptIsSigmaProp
@@ -157,6 +161,19 @@ fn decode_self_registers(
 /// Routed through the production `candidate_to_eval_box` bridge so id /
 /// raw_bytes are computed exactly as the node computes them.
 fn build_self_box(tree_bytes: &[u8], registers: AdditionalRegisters) -> Result<EvalBox, Outcome> {
+    // A size field longer than the bytes that follow: a node could not read
+    // such a box, so SELF holds the tree as parsed without the size field.
+    let size_overruns = tree_bytes.first().is_some_and(|h| h & 0x08 != 0) && {
+        let mut probe = VlqReader::new(&tree_bytes[1..]);
+        probe.get_u32_exact().is_ok_and(|size| size as usize > probe.remaining())
+    };
+    let lenient;
+    let tree_bytes: &[u8] = if size_overruns {
+        lenient = lenient_tree_bytes(tree_bytes);
+        &lenient
+    } else {
+        tree_bytes
+    };
     let mut r = VlqReader::new(tree_bytes);
     let tree = match read_ergo_tree(&mut r) {
         Ok(t) => t,
@@ -170,10 +187,13 @@ fn build_self_box(tree_bytes: &[u8], registers: AdditionalRegisters) -> Result<E
     let register_bytes = rw.result();
     // from_trusted_raw_parts: tree bytes verbatim (the entry's own bytes ARE
     // the canonical serialization — arkadianet's byte-round-trip invariant).
+    // The box holds the tree's own span: what the reader consumed, without
+    // any bytes after it and cut at a sized tree's declared size.
+    let consumed = tree_bytes.len() - r.remaining();
     let candidate = ErgoBoxCandidate::from_trusted_raw_parts(
         1_000_000,
         tree,
-        tree_bytes.to_vec(),
+        tree_bytes[..consumed].to_vec(),
         0,
         Vec::new(),
         registers,
@@ -334,7 +354,7 @@ pub fn run_entry(
         ergo_tree_version: tree_version,
     };
 
-    let mut cost = CostAccumulator::recording_only();
+    let mut cost = CostAccumulator::new(SCRIPT_COST_LIMIT);
     match conformance::eval_to_value_with_cost(&tree.body, &ctx, &tree.constants, &mut cost) {
         Ok(v) => {
             let env = sval::BoxEnv {
@@ -663,7 +683,7 @@ pub fn run_entry_fullctx(
         ergo_tree_version: tree.version,
     };
 
-    let mut cost = CostAccumulator::recording_only();
+    let mut cost = CostAccumulator::new(SCRIPT_COST_LIMIT);
     match conformance::eval_to_value_with_cost(&tree.body, &ctx, &tree.constants, &mut cost) {
         Ok(v) => {
             let env = sval::BoxEnv {

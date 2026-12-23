@@ -16,12 +16,14 @@
 //! (no validation to bypass). GroupElement mirrors the wire reader's
 //! `from_bytes` (lenient, no curve check) — faithfully arkadianet.
 
+use ergo_primitives::digest::blake2b256;
 use ergo_primitives::group_element::GroupElement;
 use ergo_primitives::reader::VlqReader;
 use ergo_primitives::writer::VlqWriter;
+use ergo_ser::header::write_header;
 use ergo_ser::sigma_type::SigmaType;
 use ergo_ser::sigma_value::{read_value, write_sigma_boolean, write_value, CollValue, SigmaValue};
-use ergo_sigma::evaluator::{EvalBox, Value};
+use ergo_sigma::evaluator::{EvalBox, EvalHeader, Value};
 use serde_json::{json, Value as J};
 
 /// A bridge failure. Payload strings are diagnostic context (surfaced only in
@@ -149,6 +151,33 @@ fn box_bytes_hex(b: &EvalBox, what: &str) -> Result<String, BridgeError> {
 
 fn encode_eval_box(b: &EvalBox, what: &str) -> Result<J, BridgeError> {
     Ok(json!({"kind": "Box", "bytes_hex": box_bytes_hex(b, what)?}))
+}
+
+/// A Header is `ErgoHeader.bytes`: the slice it was read from, whose Blake2b256 is its id. arkadianet keeps that
+/// slice on a header read as a data value (`EvalHeader::received_bytes`), and it is the value. A header built from
+/// fields keeps none (a context header); its bytes are then the node's own write of its fields:
+/// `EvalHeader::to_header`, then `ergo_ser::header::write_header`, the codec this runner reads context headers with.
+/// Either way the bytes must hash to the value's id. Where they do not, the node holds no bytes that are the value:
+/// an Encode gap, never a value to grade.
+fn encode_header(h: &EvalHeader) -> Result<J, BridgeError> {
+    let bytes = match h.received_bytes() {
+        Some(slice) => slice.to_vec(),
+        None => {
+            let mut w = VlqWriter::new();
+            write_header(&mut w, &h.to_header())
+                .map_err(|e| BridgeError::Encode(format!("Header serialize: {e}")))?;
+            w.result()
+        }
+    };
+    if *blake2b256(&bytes).as_bytes() != h.id {
+        return Err(BridgeError::Encode(format!(
+            "Header: {} {} does not hash to the value's id {}",
+            if h.received_bytes().is_some() { "the read slice" } else { "the node's write" },
+            hex_lower(&bytes),
+            hex_lower(&h.id)
+        )));
+    }
+    Ok(json!({"kind": "Header", "bytes_hex": hex_lower(&bytes)}))
 }
 
 pub fn encode_value(v: &Value, env: &BoxEnv<'_>) -> Result<J, BridgeError> {
@@ -283,18 +312,14 @@ pub fn encode_value(v: &Value, env: &BoxEnv<'_>) -> Result<J, BridgeError> {
             let arr: Result<Vec<J>, _> = coll.iter().map(|b| encode_eval_box(b, what)).collect();
             json!({"kind": "Coll", "elem": {"tag": "SBox"}, "items": arr?})
         }
-        Value::CollHeader(items) if items.is_empty() => {
-            // The pinned context has EMPTY headers, so this needs no
-            // EvalHeader→wire bridge. A nonempty Coll[Header] still lands in
-            // the Encode-gap arm below (none is reachable today: headers are
-            // pinned empty and the impl refuses SHeader constants).
-            json!({"kind": "Coll", "elem": {"tag": "SHeader"}, "items": []})
+        Value::Header(h) => encode_header(h)?,
+        Value::CollHeader(items) => {
+            let arr: Result<Vec<J>, _> = items.iter().map(encode_header).collect();
+            json!({"kind": "Coll", "elem": {"tag": "SHeader"}, "items": arr?})
         }
         // No canonical SValue encoding exists for these (the contract table
-        // has no row): Unit, Str, CollHeader/Header (no EvalHeader→wire
-        // bridge yet — unreachable today: headers are pinned EMPTY and the
-        // impl refuses SHeader constants), Func/Global/PreHeader/
-        // BoxCollection markers. Surfaced as a `panicked` note (§3).
+        // has no row): Unit, Str, Func/Global/PreHeader markers. Surfaced as
+        // a `panicked` note (§3).
         other => {
             return Err(BridgeError::Encode(format!(
                 "no canonical SValue encoding for {other:?}"
@@ -385,8 +410,8 @@ pub fn decode_constant(j: &J) -> Result<(SigmaType, SigmaValue), BridgeError> {
         "SigmaProp" => read_value_bytes(SigmaType::SSigmaProp, &hex_field("raw_hex")?)?,
         "Box" => read_value_bytes(SigmaType::SBox, &hex_field("bytes_hex")?)?,
         "AvlTree" => read_value_bytes(SigmaType::SAvlTree, &hex_field("bytes_hex")?)?,
-        // The impl has no SHeader value carrier; read_value(SHeader) refuses
-        // — the library's own verdict on blessed input material ⇒ errored.
+        // The node's own SHeader reader; its refusal is the library's verdict
+        // on blessed input material ⇒ errored.
         "Header" => read_value_bytes(SigmaType::SHeader, &hex_field("bytes_hex")?)?,
         // Compact byte-collection input form (runner-contract §2):
         // semantically identical to Coll/SByte/items — input-side only
@@ -497,7 +522,7 @@ mod tests {
         use ergo_sigma::evaluator::CollItems;
         let pair = |a: i32, b: i64| Value::Tuple(vec![Value::Int(a), Value::Long(b)]);
         let elem = SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong]);
-        let columns = Some(Box::new((Value::CollInt(vec![1, 2, 3]), Value::CollLong(vec![1, 2]))));
+        let columns = Some(Box::new((Value::CollInt(vec![1, 2, 3].into()), Value::CollLong(vec![1, 2].into()))));
         let v = Value::CollLegacyPair(CollItems::new(vec![pair(1, 1), pair(2, 2)]), Box::new(elem), columns);
         let got = with_env(|env| encode_value(&v, env)).expect("encode");
         assert_eq!(got, json!({"kind": "Coll",
@@ -565,6 +590,61 @@ mod tests {
         assert!(matches!(h, Err(BridgeError::Refused(_))), "got {h:?}");
         let d = decode_constant(&json!({"kind": "Nope", "value": 1}));
         assert!(matches!(d, Err(BridgeError::Decode(_))), "got {d:?}");
+    }
+
+    /// Headers whose bytes are the node's write of their fields come back as they were read, alone and in a
+    /// Coll[Header], with or without the node keeping the read slice: the v2 spec fixture and a mainnet v1 header
+    /// (27-byte `d`), both inputs of vectors/eval/v6/spec/Global.deserializeTo_header.json.
+    #[test]
+    fn header_encodes_as_it_was_read() {
+        const V2: &str = "02ac2101807f0000ca01ff0119db227f202201007f62000177a080005d440896d05d3f80dcff7f5e7f59007294c180808d0158d1ff6ba10000f901c7f0ef87dcfff17fffacb6ff7f7f1180d2ff7f1e24ffffe1ff937f807f0797b9ff6ebdae007e5c8c00b8403d3701557181c8df800001b6d5009e2201c6ff807d71808c00019780f087adb3fcdbc0b3441480887f80007f4b01cf7f013ff1ffff564a0000b9a54f00770e807f41ff88c00240000080c0250000000003bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c0000000000003105";
+        const V1: &str = "010000000000000000000000000000000000000000000000000000000000000000766ab7a313cd2fb66d135b0be6662aa02dfa8e5b17342c05a04396268df0bfbb93fb06aa44413ff57ac878fda9377207d5db0e78833556b331b4d9727b3153ba18b7a08878f2a7ee4389c5a1cece1e2724abe8b8adc8916240dd1bcac069177303f1f6cee9ba2d0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8060117650100000003be7ad70c74f691345cbedba19f4844e7fc514e1188a7929f5ae261d5bb00bb6602da9385ac99014ddcffe88d2ac5f28ce817cd615f270a0a5eae58acfb9fd9f6a0000000030151dc631b7207d4420062aeb54e82b0cfb160ff6ace90ab7754f942c4c3266b";
+        for hex in [V2, V1] {
+            roundtrip(json!({"kind": "Header", "bytes_hex": hex}));
+        }
+        let headers: Vec<_> = [V2, V1]
+            .iter()
+            .map(|hex| {
+                let (tpe, val) = decode_constant(&json!({"kind": "Header", "bytes_hex": hex})).expect("decode");
+                match sigma_to_value(&tpe, &val).expect("sigma_to_value") {
+                    Value::Header(h) => *h,
+                    other => panic!("not a Header: {other:?}"),
+                }
+            })
+            .collect();
+        let got = with_env(|env| encode_value(&Value::CollHeader(headers), env)).expect("encode");
+        assert_eq!(got, json!({"kind": "Coll", "elem": {"tag": "SHeader"}, "items": [
+            {"kind": "Header", "bytes_hex": V2}, {"kind": "Header", "bytes_hex": V1}]}));
+    }
+
+    /// A header read from bytes that are not the node's write of its fields is the slice it was read from, never the
+    /// rewritten bytes. The v1 header of Global.deserializeTo_header_v1_pow_distance #4, `d` = 2^255 - 1 with a
+    /// leading zero byte (dLen 33).
+    #[test]
+    fn header_read_from_a_non_canonical_slice_is_that_slice() {
+        let hex = format!(
+            "01ac2101807f0000ca01ff0119db227f202201007f62000177a080005d440896d05d3f80dcff7f5e7f59007294c180808d0158d1ff6ba10000f901c7f0ef87dcfff17fffacb6ff7f7f1180d2ff7f1e24ffffe1ff937f807f0797b9ff6ebdae007e5c8c00b8403d3701557181c8df800001b6d5009e2201c6ff807d71808c00019780f087adb3fcdbc0b3441480887f80007f4b01cf7f013ff1ffff564a0000b9a54f00770e807f41ff88c00240000080c02500000003bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c03bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c000000000000310521007f{}",
+            "ff".repeat(31)
+        );
+        let j = json!({"kind": "Header", "bytes_hex": hex});
+        let (tpe, val) = decode_constant(&j).expect("decode");
+        let v = sigma_to_value(&tpe, &val).expect("sigma_to_value");
+        let Value::Header(h) = &v else { panic!("not a Header: {v:?}") };
+        assert_eq!(h.received_bytes().map(hex_lower), Some(hex.clone()), "the node keeps the read slice");
+        let got = with_env(|env| encode_value(&v, env)).expect("encode");
+        assert_eq!(got, j);
+    }
+
+    /// Bytes that do not hash to the header's id are no value of it: a header built from fields under another id
+    /// is an Encode gap.
+    #[test]
+    fn header_whose_bytes_miss_its_id_is_an_encode_gap() {
+        const V2: &str = "02ac2101807f0000ca01ff0119db227f202201007f62000177a080005d440896d05d3f80dcff7f5e7f59007294c180808d0158d1ff6ba10000f901c7f0ef87dcfff17fffacb6ff7f7f1180d2ff7f1e24ffffe1ff937f807f0797b9ff6ebdae007e5c8c00b8403d3701557181c8df800001b6d5009e2201c6ff807d71808c00019780f087adb3fcdbc0b3441480887f80007f4b01cf7f013ff1ffff564a0000b9a54f00770e807f41ff88c00240000080c0250000000003bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c0000000000003105";
+        let bytes = hex_decode(V2).expect("hex");
+        let header = ergo_ser::header::read_header(&mut VlqReader::new(&bytes)).expect("header");
+        let v = Value::Header(Box::new(EvalHeader::from_header(&header, [0; 32])));
+        let r = with_env(|env| encode_value(&v, env));
+        assert!(matches!(r, Err(BridgeError::Encode(_))), "got {r:?}");
     }
 
     /// Every leaf tag in runner-contract §4 maps to its EXACT string both

@@ -161,8 +161,9 @@ fn run_vector_file(path: &Path) -> Vec<(String, J, J)> {
                 let activated = entry["version"]["activated"]
                     .as_u64()
                     .expect("wire entry missing version.activated") as u8;
+                let tree_version = entry["version"]["ergoTree"].as_u64().map(|v| v as u8);
                 let actual = caught_actual(std::panic::AssertUnwindSafe(|| {
-                    wire::run_entry(kind, bytes_hex, activated).to_json()
+                    wire::run_entry_at(kind, bytes_hex, activated, tree_version).to_json()
                 }));
                 // Non-identity round-trip (e.g. santa-wire ErgoTree: a
                 // non-canonical input → JVM-canonical re-serialization): the
